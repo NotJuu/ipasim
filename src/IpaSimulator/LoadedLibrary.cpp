@@ -39,33 +39,46 @@ void LoadedLibrary::checkInRange(uint64_t Addr) {
     Log.error() << "address " << Addr << " out of range" << Log.end();
 }
 
+void LoadedDylib::indexSymbols() {
+  using namespace LIEF::MachO;
+
+  SymbolsIndexed = true;
+  for (Symbol &Sym : Bin.symbols())
+    // `emplace` keeps the first occurrence, mirroring LIEF's `get_symbol`.
+    Symbols.emplace(Sym.name(), Sym.value());
+}
+
 uint64_t LoadedDylib::findSymbol(DynamicLoader &DL, const string &Name) {
   using namespace LIEF::MachO;
 
-  if (!Bin.has_symbol(Name)) {
-    // Try also re-exported libraries.
-    for (DylibCommand &Lib : Bin.libraries()) {
-      if (Lib.command() != LOAD_COMMAND_TYPES::LC_REEXPORT_DYLIB)
-        continue;
+  if (!SymbolsIndexed)
+    indexSymbols();
 
-      LoadedLibrary *LL = DL.load(Lib.name());
-      if (!LL)
-        continue;
+  auto It = Symbols.find(Name);
+  if (It != Symbols.end())
+    return StartAddress + It->second;
 
-      // If the target library is DLL, it doesn't have underscore prefixes, so
-      // we need to remove it.
-      uint64_t SymAddr;
-      if (!LL->hasUnderscorePrefix() && Name[0] == '_')
-        SymAddr = LL->findSymbol(DL, Name.substr(1));
-      else
-        SymAddr = LL->findSymbol(DL, Name);
+  // Try also re-exported libraries.
+  for (DylibCommand &Lib : Bin.libraries()) {
+    if (Lib.command() != LOAD_COMMAND_TYPES::LC_REEXPORT_DYLIB)
+      continue;
 
-      if (SymAddr)
-        return SymAddr;
-    }
-    return 0;
+    LoadedLibrary *LL = DL.load(Lib.name());
+    if (!LL)
+      continue;
+
+    // If the target library is DLL, it doesn't have underscore prefixes, so
+    // we need to remove it.
+    uint64_t SymAddr;
+    if (!LL->hasUnderscorePrefix() && !Name.empty() && Name[0] == '_')
+      SymAddr = LL->findSymbol(DL, Name.substr(1));
+    else
+      SymAddr = LL->findSymbol(DL, Name);
+
+    if (SymAddr)
+      return SymAddr;
   }
-  return StartAddress + Bin.get_symbol(Name).value();
+  return 0;
 }
 
 uint64_t LoadedDll::findSymbol(DynamicLoader &DL, const string &Name) {

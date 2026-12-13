@@ -9,7 +9,11 @@
 #include "ipasim/LoadedLibrary.hpp"
 
 #include <ffi.h>
+#include <map>
+#include <mutex>
 #include <stack>
+#include <tuple>
+#include <unordered_map>
 
 namespace ipasim {
 
@@ -61,6 +65,20 @@ public:
   template <typename... ArgTys> void *callBackR(void *FP, ArgTys... Args);
 
 private:
+  // Resolved target of a call from emulated code into a native DLL. Resolving
+  // it is expensive (library lookup, wrapper index and symbol lookup, or
+  // Objective-C metadata scan), so results are cached per address.
+  struct CallTarget {
+    enum KindTy {
+      WrapperDLL,    // Native wrapper function, called with `R0`.
+      WrapperDylib,  // Emulated wrapper, execution is redirected to it.
+      DynamicMethod, // Simple Objective-C method called dynamically.
+    } Kind;
+    uint64_t Addr;     // Address to call or jump to
+    bool Returns;      // `DynamicMethod` only
+    uint32_t ArgBytes; // `DynamicMethod` only
+  };
+
   // Emulator hooks
   bool handleFetchProtMem(uc_mem_type Type, uint64_t Addr, int Size,
                           int64_t Value);
@@ -68,6 +86,9 @@ private:
   bool handleMemWrite(uc_mem_type Type, uint64_t Addr, int Size, int64_t Value);
   bool handleMemUnmapped(uc_mem_type Type, uint64_t Addr, int Size,
                          int64_t Value);
+  // Call dispatching helpers
+  bool resolveCallTarget(uint64_t Addr, CallTarget &Target);
+  void dispatchCall(const CallTarget &Target);
   // Trampoline helpers
   void *createTrampoline(void *Addr, size_t ArgC, bool Returns);
   void handleTrampoline(void *Ret, void **Args, void *Data);
@@ -86,13 +107,24 @@ private:
   std::stack<uint32_t> LRs;               // Stack of return addresses
   bool Restart, Continue, RestartFromLRs; // See `execute(uint64_t)`.
   std::function<void()> Continuation;     // See `continueOutsideEmulation`.
+  // Cache of resolved calls from emulated code (see `handleFetchProtMem`).
+  std::unordered_map<uint64_t, CallTarget> CallTargets;
+  // Cache of translated function pointers (see `translate`), so that we don't
+  // create a new trampoline (and leak it) every time the same pointer is
+  // translated. Key is (function pointer, argument count, returns); argument
+  // count `-1` is used for `translate(void *)`.
+  std::map<std::tuple<uint64_t, size_t, bool>, void *> Translated;
+  std::mutex TranslatedMutex;
 };
 
 // Represents a dynamic call from the guest (emulated) into the host (native).
 class DynamicCaller {
 public:
   DynamicCaller(Emulator &Emu)
-      : Emu(Emu), RegId(UC_ARM_REG_R0), SP(Emu.readReg(UC_ARM_REG_SP)) {}
+      : Emu(Emu), RegId(UC_ARM_REG_R0), SP(Emu.readReg(UC_ARM_REG_SP)) {
+    Args.reserve(MaxArgs);
+  }
+  static constexpr size_t MaxArgs = 6;
   void loadArg(size_t Size);
   bool call(bool Returns, uint32_t Addr);
 
@@ -167,7 +199,6 @@ private:
   DynamicLoader &Dyld;
   Emulator &Emu;
   SysTranslator &Sys;
-  std::vector<uint32_t> Args;
 };
 
 // Helper class for decoding Objective-C's type encodings.
