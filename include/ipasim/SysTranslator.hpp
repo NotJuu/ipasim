@@ -7,6 +7,8 @@
 #include "ipasim/DynamicLoader.hpp"
 #include "ipasim/Emulator.hpp"
 #include "ipasim/LoadedLibrary.hpp"
+#include "ipasim/Logger.hpp"
+#include "ipasim/TextBlockStream.hpp"
 
 #include <ffi.h>
 #include <map>
@@ -16,6 +18,10 @@
 #include <unordered_map>
 
 namespace ipasim {
+
+// Defined in `IpaSimulator.cpp`. Declared here, because templates below use it
+// (they previously compiled only thanks to MSVC's delayed template parsing).
+extern Logger<LogStream> Log;
 
 // Represents the layer in our emulator that translates function calls between
 // the host (native libraries) and the guest (emulated libraries). It also
