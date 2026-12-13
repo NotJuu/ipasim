@@ -3,8 +3,10 @@
 #ifndef IPASIM_EMULATOR_HPP
 #define IPASIM_EMULATOR_HPP
 
+#include <memory>
 #include <unicorn/unicorn.h>
 #include <utility>
+#include <vector>
 
 namespace ipasim {
 
@@ -39,7 +41,8 @@ public:
       : UC(initUC()), Dyld(Dyld), IgnoreError(false) {}
   Emulator(const Emulator &) = delete;
   Emulator(Emulator &&E)
-      : UC(nullptr), Dyld(E.Dyld), IgnoreError(E.IgnoreError) {
+      : UC(nullptr), Dyld(E.Dyld), IgnoreError(E.IgnoreError),
+        HookData(std::move(E.HookData)) {
     std::swap(UC, E.UC);
   }
   ~Emulator();
@@ -57,7 +60,12 @@ public:
   template <typename T, typename F>
   void hook(uc_hook_type Type, F T::*Handler, T *Instance) {
     using Helper = hooks::FunctionHelper<T, F>;
-    hook(Type, Helper::hook, new typename Helper::DataTy{Instance, Handler});
+    // Keep the hook data alive for the lifetime of the emulator (previously,
+    // it was allocated with `new` and never freed).
+    auto Data = std::make_shared<typename Helper::DataTy>(
+        typename Helper::DataTy{Instance, Handler});
+    HookData.push_back(Data);
+    hook(Type, Helper::hook, Data.get());
   }
   // Won't report the next error.
   void ignoreNextError();
@@ -66,6 +74,7 @@ private:
   uc_engine *UC;
   DynamicLoader &Dyld;
   bool IgnoreError;
+  std::vector<std::shared_ptr<void>> HookData; // Owned data of member hooks
 
   static uc_engine *initUC();
   static void callUCStatic(uc_err Err);

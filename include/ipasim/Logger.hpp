@@ -17,6 +17,11 @@
 #define SUBLANG_DEFAULT 0x01 // user default
 
 #include <winrt/base.h>
+// Current C++/WinRT doesn't include `<windows.h>` anymore, so declare the
+// functions we need (compatible with their declarations in `<debugapi.h>`).
+extern "C" __declspec(dllimport) void __stdcall OutputDebugStringA(const char *);
+extern "C" __declspec(dllimport) void __stdcall
+OutputDebugStringW(const wchar_t *);
 #else
 __declspec(dllimport) __stdcall void OutputDebugStringA(const char *);
 __declspec(dllimport) __stdcall void OutputDebugStringW(const wchar_t *);

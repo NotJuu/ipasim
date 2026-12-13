@@ -6,9 +6,11 @@
 #include "ipasim/IpaSimulator.hpp"
 #include "ipasim/IpaSimulator/Config.hpp"
 
+#include <cstring>
 #include <filesystem>
 #include <psapi.h> // For `GetModuleInformation`
 #include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Foundation.h> // For `IAsyncOperation::get`
 #include <winrt/Windows.Storage.h>
 
 using namespace ipasim;
@@ -42,15 +44,23 @@ DynamicLoader::DynamicLoader(Emulator &Emu) : Emu(Emu) {
 }
 
 LoadedLibrary *DynamicLoader::load(const string &Path) {
+  // Fast path: this exact path was already resolved before.
+  auto C = LoadCache.find(Path);
+  if (C != LoadCache.end())
+    return C->second;
+
   BinaryPath BP(resolvePath(Path));
 
   auto I = LLs.find(BP.Path);
   if (I != LLs.end())
+    // Note that we don't cache here, because the library might still be in the
+    // middle of loading (circular dependencies).
     return I->second.get();
 
   // Check that file exists.
   if (!BP.isFileValid()) {
     Log.error() << "invalid file: " << BP.Path << Log.end();
+    LoadCache.emplace(Path, nullptr);
     return nullptr;
   }
 
@@ -63,6 +73,7 @@ LoadedLibrary *DynamicLoader::load(const string &Path) {
     L = loadPE(BP.Path);
   else {
     Log.error() << "invalid binary type: " << BP.Path << Log.end();
+    LoadCache.emplace(Path, nullptr);
     return nullptr;
   }
 
@@ -70,7 +81,16 @@ LoadedLibrary *DynamicLoader::load(const string &Path) {
   if (L)
     L->IsWrapper = BP.Relative && startsWith(BP.Path, "gen\\");
 
+  LoadCache.emplace(Path, L);
   return L;
+}
+
+void DynamicLoader::registerRange(const string &Path, LoadedLibrary *L) {
+  if (!L->Size)
+    return;
+  auto I = LLs.find(Path);
+  assert(I != LLs.end() && I->second.get() == L);
+  Ranges[L->StartAddress] = LibraryInfo{&I->first, L};
 }
 
 void DynamicLoader::registerMachO(const void *Hdr) {
@@ -194,6 +214,7 @@ LoadedLibrary *DynamicLoader::loadMachO(const string &Path) {
   uint64_t Slide = Addr - LowAddr;
   LLP->StartAddress = Slide;
   LLP->Size = Size;
+  registerRange(Path, LLP);
 
   // Load segments. Inspired by `ImageLoaderMachO::mapSegments`.
   for (SegmentCommand &Seg : Bin.segments()) {
@@ -343,6 +364,8 @@ LoadedLibrary *DynamicLoader::loadPE(const string &Path) {
     LLP->MachOPoser = false;
   }
 
+  registerRange(Path, LLP);
+
   // Load the library into Unicorn engine.
   uint64_t StartAddr = alignToPageSize(LLP->StartAddress);
   uint64_t Size = roundToPageSize(LLP->Size);
@@ -351,11 +374,15 @@ LoadedLibrary *DynamicLoader::loadPE(const string &Path) {
   return LLP;
 }
 
+// This is called on every transition between emulated and native code, so it
+// must be fast. Instead of iterating all loaded libraries, we binary-search the
+// address-ordered index `Ranges`.
 LibraryInfo DynamicLoader::lookup(uint64_t Addr) {
-  for (auto &Pair : LLs) {
-    LoadedLibrary *LL = Pair.second.get();
-    if (LL->isInRange(Addr))
-      return {&Pair.first, LL};
+  auto I = Ranges.upper_bound(Addr);
+  if (I != Ranges.begin()) {
+    --I;
+    if (I->second.Lib->isInRange(Addr))
+      return I->second;
   }
   return {nullptr, nullptr};
 }

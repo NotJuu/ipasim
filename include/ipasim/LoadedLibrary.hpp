@@ -10,6 +10,8 @@
 #include <LIEF/LIEF.hpp>
 #include <Windows.h>
 #include <cassert>
+#include <memory>
+#include <unordered_map>
 
 namespace ipasim {
 
@@ -55,11 +57,16 @@ public:
 
 // A `.dylib` loaded via library LIEF.
 class LoadedDylib : public LoadedLibrary {
+private:
+  // Must be declared (and hence initialized) before `Bin`.
+  std::unique_ptr<LIEF::MachO::FatBinary> Fat;
+
 public:
   LIEF::MachO::Binary &Bin;
 
-  LoadedDylib(std::unique_ptr<LIEF::MachO::FatBinary> &&Fat)
-      : Fat(move(Fat)), Bin(Fat->at(0)), Header(0) {}
+  LoadedDylib(std::unique_ptr<LIEF::MachO::FatBinary> &&FatBin)
+      : Fat(std::move(FatBin)), Bin(Fat->at(0)), Header(0),
+        SymbolsIndexed(false) {}
 
   bool isDylib() override { return true; }
   uint64_t findSymbol(DynamicLoader &DL, const std::string &Name) override;
@@ -74,8 +81,14 @@ public:
   }
 
 private:
-  std::unique_ptr<LIEF::MachO::FatBinary> Fat;
   uint64_t Header;
+  // Lazily built index of symbol name -> symbol value (RVA). LIEF's
+  // `has_symbol`/`get_symbol` are linear scans, which made binding (one lookup
+  // per bound symbol) quadratic.
+  std::unordered_map<std::string, uint64_t> Symbols;
+  bool SymbolsIndexed;
+
+  void indexSymbols();
 };
 
 // A `.dll` loaded via Windows API.

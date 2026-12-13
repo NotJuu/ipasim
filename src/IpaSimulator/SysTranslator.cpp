@@ -8,7 +8,9 @@
 #include "ipasim/IpaSimulator/Config.hpp"
 #include "ipasim/WrapperIndex.hpp"
 
+#include <cstring>
 #include <filesystem>
+#include <memory>
 #include <thread>
 
 using namespace ipasim;
@@ -142,6 +144,9 @@ void SysTranslator::continueOutsideEmulation(function<void()> &&Cont) {
 // Note that we never return `true` from this handler, so that protected memory
 // stays protected in Unicorn. If we returned `true`, Unicorn would fetch the
 // memory, and it would get into the cache, effectively becoming unprotected.
+//
+// This handler runs on every call from emulated code into native code, so the
+// expensive part (finding out what to call) is cached in `CallTargets`.
 bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
                                        int Size, int64_t Value) {
   // Handle return to kernel.
@@ -152,6 +157,21 @@ bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
     return false;
   }
 
+  auto It = CallTargets.find(Addr);
+  if (It == CallTargets.end()) {
+    CallTarget Target;
+    if (!resolveCallTarget(Addr, Target))
+      return false;
+    It = CallTargets.emplace(Addr, Target).first;
+  }
+
+  dispatchCall(It->second);
+
+  Emu.ignoreNextError();
+  return false;
+}
+
+bool SysTranslator::resolveCallTarget(uint64_t Addr, CallTarget &Target) {
   // Check that the target address is in some loaded library.
   LibraryInfo LI(Dyld.lookup(Addr));
   if (!LI.Lib) {
@@ -175,20 +195,8 @@ bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
   }
 
   if (Wrapper) {
-    // Read register R0 containing address of our structure with function
-    // arguments and return value.
-    uint32_t R0 = Emu.readReg(UC_ARM_REG_R0);
-
-    continueOutsideEmulation([=]() {
-      // Call the target function.
-      auto *Func = reinterpret_cast<void (*)(uint32_t)>(Addr);
-      Func(R0);
-
-      returnToEmulation();
-    });
-
-    Emu.ignoreNextError();
-    return false;
+    Target = CallTarget{CallTarget::WrapperDLL, Addr, false, 0};
+    return true;
   }
 
   // If the target is not a wrapper DLL, we must find and call the corresponding
@@ -206,12 +214,16 @@ bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
   // Load `WrapperIndex`.
   uint64_t IdxAddr =
       WrapperLib->findSymbol(Dyld, "?Idx@@3UWrapperIndex@ipasim@@A");
+  if (!IdxAddr) {
+    Log.error() << "cannot find wrapper index in " << WrapperPath << Log.end();
+    return false;
+  }
   auto *Idx = reinterpret_cast<WrapperIndex *>(IdxAddr);
 
   uint64_t RVA = Addr - LI.Lib->StartAddress + DLLBase;
 
   // Find Dylib with the corresponding wrapper.
-  auto Entry = Idx->Map.find(RVA);
+  auto Entry = Idx->Map.find(static_cast<uint32_t>(RVA));
   if (Entry != Idx->Map.end()) {
     const string &Dylib = Idx->Dylibs[Entry->second];
     LoadedLibrary *WrapperDylib = Dyld.load(Dylib);
@@ -221,30 +233,29 @@ bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
     }
 
     // Find the correct wrapper using its alias.
-    Addr = WrapperDylib->findSymbol(
+    uint64_t WrapperAddr = WrapperDylib->findSymbol(
         Dyld, WrapsPrefix.S + DLLPath.stem().string() + "_" + to_string(RVA));
-    if (!Addr) {
+    if (!WrapperAddr) {
       Log.error() << "cannot find wrapper for 0x" << to_hex_string(RVA)
                   << " in " << *LI.LibPath << Log.end();
       return false;
     }
 
     if constexpr (PrintEmuInfo)
-      Log.info() << "found wrapper at " << Dyld.dumpAddr(Addr) << Log.end();
+      Log.info() << "found wrapper at " << Dyld.dumpAddr(WrapperAddr)
+                 << Log.end();
 
-    // Note that doing just `Emu.writeReg(UC_ARM_REG_PC, Addr);` instead of all
-    // this didn't work in Release mode for some reason.
-    Emu.stop();
-    Restart = true;
-    RestartFromLRs = true;
-    LRs.push(Addr);
-
-    Emu.ignoreNextError();
-    return false;
+    Target = CallTarget{CallTarget::WrapperDylib, WrapperAddr, false, 0};
+    return true;
   }
 
   // If there's no corresponding wrapper, maybe this is a simple Objective-C
   // method and we can translate it dynamically.
+  if (!LI.Lib->hasMachO()) {
+    Log.error() << "cannot find wrapper for " << Dyld.dumpAddr(Addr, LI)
+                << Log.end();
+    return false;
+  }
   ObjCMethod M = LI.Lib->getMachO().findMethod(Addr);
   if (!M) {
     Log.error() << "cannot find Objective-C method for "
@@ -272,27 +283,66 @@ bool SysTranslator::handleFetchProtMem(uc_mem_type Type, uint64_t Addr,
     return false;
   }
 
-  // Process function arguments.
-  auto DC = make_unique<DynamicCaller>(Emu);
+  // Process function arguments. Since `DynamicCaller::loadArg` consumes
+  // arguments word by word, we only need to remember their total size.
+  size_t ArgBytes = 0;
   while (TD.hasNext()) {
     size_t Size = TD.getNextTypeSize();
     if (Size == TypeDecoder::InvalidSize)
       return false;
-    DC->loadArg(Size);
+    ArgBytes += Size;
+  }
+  if (ArgBytes > DynamicCaller::MaxArgs * 4) {
+    Log.error() << "function has too many arguments: "
+                << Dyld.dumpAddr(Addr, LI, M) << Log.end();
+    return false;
   }
 
-  continueOutsideEmulation([=, DCP = DC.release()]() {
-    unique_ptr<DynamicCaller> DC(DCP);
+  Target = CallTarget{CallTarget::DynamicMethod, Addr, Returns,
+                      static_cast<uint32_t>(ArgBytes)};
+  return true;
+}
 
-    // Call the function.
-    if (!DC->call(Returns, Addr))
-      return;
+void SysTranslator::dispatchCall(const CallTarget &Target) {
+  uint64_t Addr = Target.Addr;
+  switch (Target.Kind) {
+  case CallTarget::WrapperDLL: {
+    // Read register R0 containing address of our structure with function
+    // arguments and return value.
+    uint32_t R0 = Emu.readReg(UC_ARM_REG_R0);
 
-    returnToEmulation();
-  });
+    continueOutsideEmulation([this, Addr, R0]() {
+      // Call the target function.
+      auto *Func = reinterpret_cast<void (*)(uint32_t)>(Addr);
+      Func(R0);
 
-  Emu.ignoreNextError();
-  return false;
+      returnToEmulation();
+    });
+    break;
+  }
+  case CallTarget::WrapperDylib:
+    // Note that doing just `Emu.writeReg(UC_ARM_REG_PC, Addr);` instead of all
+    // this didn't work in Release mode for some reason.
+    Emu.stop();
+    Restart = true;
+    RestartFromLRs = true;
+    LRs.push(static_cast<uint32_t>(Addr));
+    break;
+  case CallTarget::DynamicMethod: {
+    DynamicCaller DC(Emu);
+    DC.loadArg(Target.ArgBytes);
+    bool Returns = Target.Returns;
+
+    continueOutsideEmulation([this, DC, Returns, Addr]() mutable {
+      // Call the function.
+      if (!DC.call(Returns, static_cast<uint32_t>(Addr)))
+        return;
+
+      returnToEmulation();
+    });
+    break;
+  }
+  }
 }
 
 void SysTranslator::handleCode(uint64_t Addr, uint32_t Size) {
@@ -325,10 +375,13 @@ bool SysTranslator::handleMemUnmapped(uc_mem_type Type, uint64_t Addr, int Size,
     Log.info() << "unmapped memory manipulation at " << Dyld.dumpAddr(Addr)
                << " (" << Size << ")" << Log.end();
 
-  // Map the memory, so that emulation can continue.
-  Addr = DynamicLoader::alignToPageSize(Addr);
-  Size = DynamicLoader::roundToPageSize(Size);
-  Emu.mapMemory(Addr, Size, UC_PROT_READ | UC_PROT_WRITE);
+  // Map the memory, so that emulation can continue. Note that the access can
+  // straddle a page boundary, so we must cover the whole `[Addr, Addr + Size)`
+  // range (previously, only `Size` rounded up from the aligned start was
+  // mapped, which could miss the second page).
+  uint64_t Start = DynamicLoader::alignToPageSize(Addr);
+  uint64_t End = DynamicLoader::roundToPageSize(Addr + Size);
+  Emu.mapMemory(Start, End - Start, UC_PROT_READ | UC_PROT_WRITE);
 
   return true;
 }
@@ -371,6 +424,15 @@ void *SysTranslator::translate(void *FP) {
   auto *Dylib = dynamic_cast<LoadedDylib *>(LI.Lib);
   if (!Dylib)
     return FP;
+
+  // Reuse previous translation of the same pointer.
+  auto Key = make_tuple(Addr, static_cast<size_t>(-1), false);
+  {
+    lock_guard<mutex> Lock(TranslatedMutex);
+    auto It = Translated.find(Key);
+    if (It != Translated.end())
+      return It->second;
+  }
 
   ObjCMethod M = Dylib->getMachO().findMethod(Addr);
   if (!M) {
@@ -423,7 +485,12 @@ void *SysTranslator::translate(void *FP) {
   }
 
   // Now, create trampoline.
-  return createTrampoline(FP, ArgC, Returns);
+  void *Result = createTrampoline(FP, ArgC, Returns);
+  if (Result) {
+    lock_guard<mutex> Lock(TranslatedMutex);
+    Translated.emplace(Key, Result);
+  }
+  return Result;
 }
 
 void *SysTranslator::translate(void *FP, size_t ArgC, bool Returns) {
@@ -437,6 +504,15 @@ void *SysTranslator::translate(void *FP, size_t ArgC, bool Returns) {
   auto *Dylib = dynamic_cast<LoadedDylib *>(LI.Lib);
   if (!Dylib)
     return FP;
+
+  // Reuse previous translation of the same pointer.
+  auto Key = make_tuple(Addr, ArgC, Returns);
+  {
+    lock_guard<mutex> Lock(TranslatedMutex);
+    auto It = Translated.find(Key);
+    if (It != Translated.end())
+      return It->second;
+  }
 
   // If `FP` is a Dylib wrapper, we can skip it, we just need to find what it
   // wraps.
@@ -469,27 +545,36 @@ void *SysTranslator::translate(void *FP, size_t ArgC, bool Returns) {
         continue;
       }
 
-      Addr = Lib->StartAddress + RVA - DLLBase;
+      uint64_t Target = Lib->StartAddress + RVA - DLLBase;
       if constexpr (PrintEmuInfo)
         Log.info() << "skipped wrapper for symbol " << Symbol.name() << " ("
-                   << Dyld.dumpAddr(Addr) << ")" << Log.end();
-      return reinterpret_cast<void *>(Addr);
+                   << Dyld.dumpAddr(Target) << ")" << Log.end();
+      void *Result = reinterpret_cast<void *>(Target);
+      lock_guard<mutex> Lock(TranslatedMutex);
+      Translated.emplace(Key, Result);
+      return Result;
     }
 
-  return createTrampoline(FP, ArgC, Returns);
+  void *Result = createTrampoline(FP, ArgC, Returns);
+  if (Result) {
+    lock_guard<mutex> Lock(TranslatedMutex);
+    Translated.emplace(Key, Result);
+  }
+  return Result;
 }
 
 void *SysTranslator::createTrampoline(void *FP, size_t ArgC, bool Returns) {
   assert(ArgC <= 4);
 
-  // TODO: Don't create different trampolines for the same `FP`.
-  auto *Tr = new Trampoline;
+  // Note that callers (`translate`) cache the result, so the same `FP` doesn't
+  // get multiple trampolines. Successfully created trampolines live for the
+  // whole lifetime of the process (they can be called at any time).
+  auto Tr = make_unique<Trampoline>();
   Tr->Returns = Returns;
   Tr->ArgC = ArgC;
   Tr->Addr = reinterpret_cast<uint64_t>(FP);
 
   void *Ptr;
-  // TODO: `Closure` nor `Tr` are never deallocated.
   auto *Closure = reinterpret_cast<ffi_closure *>(
       ffi_closure_alloc(sizeof(ffi_closure), &Ptr));
   if (!Closure) {
@@ -502,13 +587,16 @@ void *SysTranslator::createTrampoline(void *FP, size_t ArgC, bool Returns) {
                    Tr->Returns ? &ffi_type_uint32 : &ffi_type_void,
                    ArgTypes) != FFI_OK) {
     Log.error("couldn't prepare CIF");
+    ffi_closure_free(Closure);
     return nullptr;
   }
-  if (ffi_prep_closure_loc(Closure, &Tr->CIF, handleTrampolineStatic, Tr,
+  if (ffi_prep_closure_loc(Closure, &Tr->CIF, handleTrampolineStatic, Tr.get(),
                            Ptr) != FFI_OK) {
     Log.error("couldn't prepare closure");
+    ffi_closure_free(Closure);
     return nullptr;
   }
+  Tr.release(); // Owned by the closure from now on.
   return Ptr;
 }
 
@@ -561,21 +649,62 @@ size_t TypeDecoder::getNextTypeSizeImpl() {
   case 'v': // void
     return 0;
   case 'c': // char
-  case '@': // id
-  case '#': // Class
-  case ':': // SEL
+  case 'C': // unsigned char
+  case 's': // short
+  case 'S': // unsigned short
+  case 'B': // C++ bool or C99 _Bool
+    // Arguments smaller than 32 bits still occupy a whole register or stack
+    // slot (both on ARM and on i386).
+    return 4;
   case 'i': // int
   case 'I': // unsigned int
+  case 'l': // long (32-bit here)
+  case 'L': // unsigned long
   case 'f': // float
+  case '*': // char *
+  case '#': // Class
+  case ':': // SEL
+    return 4;
+  case 'q': // long long
+  case 'Q': // unsigned long long
+  case 'd': // double
+    // Note that iOS's ARMv7 ABI doesn't align 64-bit values to an even
+    // register pair, so they can simply be treated as two 32-bit words.
+    return 8;
+  case '@': // id
+    if (T[1] == '?') {
+      // Block (`@?`).
+      ++T;
+    } else if (T[1] == '"') {
+      // Class name (`@"NSString"`).
+      for (T += 2; *T != '"'; ++T)
+        if (!*T) {
+          Log.error("object type ended unexpectedly");
+          return InvalidSize;
+        }
+    }
     return 4;
   case '^': // pointer to type
     ++T;
-    getNextTypeSizeImpl(); // Skip the underlying type, it's not important.
+    // Skip the underlying type, it's not important. Note that function
+    // pointers are encoded as `^?`.
+    if (*T != '?' && getNextTypeSizeImpl() == InvalidSize)
+      return InvalidSize;
     return 4;
+  case 'r': // const
+  case 'n': // in
+  case 'N': // inout
+  case 'o': // out
+  case 'O': // bycopy
+  case 'R': // byref
+  case 'V': // oneway
+    // Type qualifiers don't affect size.
+    ++T;
+    return getNextTypeSizeImpl();
   case '{': { // struct
     // Skip name of the struct.
     for (++T; *T != '='; ++T)
-      if (!*T) {
+      if (!*T || *T == '}') {
         Log.error("struct type ended unexpectedly");
         return InvalidSize;
       }
@@ -584,6 +713,10 @@ size_t TypeDecoder::getNextTypeSizeImpl() {
     // Parse type recursively (note that the struct can be also empty).
     size_t TotalSize = 0;
     while (*T != '}') {
+      if (!*T) {
+        Log.error("struct type ended unexpectedly");
+        return InvalidSize;
+      }
       size_t Size = getNextTypeSize();
       if (Size == InvalidSize)
         return InvalidSize;
@@ -593,13 +726,16 @@ size_t TypeDecoder::getNextTypeSizeImpl() {
     return TotalSize;
   }
   default:
-    Log.error("unsupported type encoding");
+    Log.error() << "unsupported type encoding '" << std::string(1, *T) << "'"
+                << Log.end();
     return InvalidSize;
   }
 }
 
 size_t TypeDecoder::getNextTypeSize() {
   size_t Result = getNextTypeSizeImpl();
+  if (Result == InvalidSize)
+    return InvalidSize;
 
   // Skip digits.
   for (++T; '0' <= *T && *T <= '9'; ++T)

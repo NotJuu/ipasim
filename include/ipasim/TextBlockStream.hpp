@@ -5,6 +5,11 @@
 
 #include "ipasim/Logger.hpp"
 
+// `<windows.h>` defines macro `GetCurrentTime` which breaks current C++/WinRT
+// headers (`Storyboard::GetCurrentTime`).
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
 #include <winrt/Windows.UI.Xaml.Controls.h>
 
 namespace ipasim {

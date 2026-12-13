@@ -12,9 +12,12 @@
 
 #include <functional>
 #include <map>
+#include <memory>
+#include <set>
 #include <stack>
 #include <string>
 #include <unicorn/unicorn.h>
+#include <unordered_map>
 #include <vector>
 
 namespace ipasim {
@@ -85,12 +88,20 @@ private:
   LoadedLibrary *loadMachO(const std::string &Path);
   LoadedLibrary *loadPE(const std::string &Path);
   void handleMachOs(size_t HdrOffset, size_t HandlerOffset);
+  // Registers address range of a library, so that `lookup` can find it.
+  void registerRange(const std::string &Path, LoadedLibrary *L);
 
   static constexpr int R_SCATTERED = 0x80000000; // From `<mach-o/reloc.h>`
   Emulator &Emu;
   uint64_t KernelAddr;
   // Loaded libraries and their paths
   std::map<std::string, std::unique_ptr<LoadedLibrary>> LLs;
+  // Cache of `load` results keyed by the (unresolved) path it was called with.
+  // Failed loads are cached, too (as `nullptr`), so that we don't hit the
+  // file system over and over again for libraries that don't exist.
+  std::unordered_map<std::string, LoadedLibrary *> LoadCache;
+  // Loaded libraries indexed by their start address (for fast `lookup`).
+  std::map<uint64_t, LibraryInfo> Ranges;
   // These are used for dyld-objc integration:
   std::vector<const void *> Hdrs; // Registered headers
   std::set<uintptr_t> HdrSet;     // Set of registered headers for faster lookup

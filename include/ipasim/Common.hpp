@@ -4,6 +4,7 @@
 #define IPASIM_COMMON_HPP
 
 #include <cstdint>
+#include <sstream>
 #include <string>
 
 #if defined(IpaSimLibrary_EXPORTS)
@@ -83,7 +84,9 @@ inline bool startsWith(const std::string &S, ConstexprString Prefix) {
   return !S.compare(0, Prefix.Len, Prefix.S);
 }
 inline bool endsWith(const std::string &S, ConstexprString Suffix) {
-  return !S.compare(S.length() - Suffix.Len, Suffix.Len, Suffix.S);
+  // Guard against `Suffix` being longer than `S` (`compare` would throw).
+  return S.length() >= Suffix.Len &&
+         !S.compare(S.length() - Suffix.Len, Suffix.Len, Suffix.S);
 }
 
 } // namespace ipasim
