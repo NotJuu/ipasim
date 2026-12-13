@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <psapi.h> // For `GetModuleInformation`
 #include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Foundation.h> // For `IAsyncOperation::get`
 #include <winrt/Windows.Storage.h>
 
 using namespace ipasim;
